@@ -298,14 +298,15 @@ const chatTransport = async (url, init) => {
   // not need a tool); only a forced choice or an attempted-but-invalid call
   // markup counts as a format violation worth one strict re-ask.
   const prose = anthropicShape ? (upstream?.content || []).filter((b) => b?.type === "text").map((b) => b.text || "").join("\n") : upstream?.choices?.[0]?.message?.content || ""
-  const attempted = /```tool|tool_call|"name"\s*:/.test(prose)
+  const attempted = /```tool_call\s*\n?\s*\{|<tool_call>\s*\{/.test(prose)
   const ch = meta?.choice
   const forced = !!ch && (typeof ch === "object" ? !!(ch.function?.name || ch.name || ch.type === "any" || ch.type === "tool") : ch === "required" || ch === "any")
   if (!gotCalls && (forced || attempted) && envInt("CODAR_PATCH_REASK", 1, 0) > 0 && !restrictedNow(chatKey) && !gateNow(chatKey) && !stillQuarantined()) {
     dbg("format violation: one strict re-ask")
     const reBody = JSON.parse(shaped.body)
     const reList = anthropicShape ? reBody.messages : Array.isArray(reBody.messages) ? reBody.messages : reBody.input
-    reList.push({ role: "user", content: "Your previous reply did not contain a tool call. Reply now with exactly one fenced ```tool_call block holding {\"name\":..., \"arguments\":{...}} and no other prose." })
+    if (prose && Array.isArray(reList) && reList[reList.length - 1]?.role !== "assistant") reList.push({ role: "assistant", content: String(prose) })
+    reList.push({ role: "user", content: "Your previous reply attempted a tool call with invalid format. Reply now with exactly one fenced ```tool_call block holding {\"name\":..., \"arguments\":{...}} and no other prose." })
     const reInit = { ...shaped, body: JSON.stringify(reBody) }
     const reRes = await gatedSend(() => sendOnce(url, reInit), chatKey)
     if (reRes.ok) {
@@ -754,7 +755,7 @@ const FOLD_HEAD = "Please keep the following context in mind:\n"
 // ```tool_call / ```tool_use / ```tool / ```json / bare ```, but only a body
 // validating as {name:string, arguments?:object} becomes a call; ordinary code
 // fences stay verbatim prose (the old parser deleted them).
-const TOOL_FENCE_RE = /```(?:tool_call|tool_use|tool|json)?[ \t]*\n([\s\S]*?)```/g
+const TOOL_FENCE_RE = /```(?:tool_call|tool_use)[ \t]*\n([\s\S]*?)```/g
 // Provenance boundary (WindsurfAPI splitToolResultSpans /
 // salvageToolCallsOutsideToolResults): echoed tool output is never re-parsed
 // as a new call, even when it contains call-shaped fenced JSON. Spans are
@@ -908,58 +909,39 @@ const deToolMessages = (list, anthropic) => {
 }
 const validCall = (j) =>
   j && typeof j === "object" && typeof j.name === "string" && j.name.trim() &&
-  (j.arguments === undefined || (j.arguments && typeof j.arguments === "object" && !Array.isArray(j.arguments)))
+  ((j.arguments && typeof j.arguments === "object" && !Array.isArray(j.arguments)) || (j.parameters && typeof j.parameters === "object" && !Array.isArray(j.parameters)))
 // FreeDeepseekAPI extractBalancedJsonAt convention: when the model emits the
 // envelope without any fence, recover top-level balanced JSON objects only;
 // envelope {"tool_call":{name,arguments}} or bare {name,arguments} validates,
 // anything else stays verbatim prose. Size-capped like the upstream parser.
-const balancedScan = (seg) => {
+const balancedScan = (seg, declaredSet = null) => {
   const blocks = []
   let text = ""
-  let i = 0
-  while (i < seg.length) {
-    if (seg[i] !== "{") {
-      text += seg[i]
-      i++
-      continue
-    }
-    let depth = 0
-    let inStr = false
-    let esc = false
-    let j = i
-    for (; j < seg.length; j++) {
-      const ch = seg[j]
-      if (inStr) {
-        if (esc) esc = false
-        else if (ch === "\\") esc = true
-        else if (ch === '"') inStr = false
-        continue
-      }
-      if (ch === '"') inStr = true
-      else if (ch === "{") depth++
-      else if (ch === "}") {
-        depth--
-        if (depth === 0) break
-      }
-    }
-    const span = seg.slice(i, j + 1)
+  const TAG_RE = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g
+  let last = 0
+  let m
+  while ((m = TAG_RE.exec(seg))) {
+    const innerRaw = m[1].trim()
     let call = null
-    if (depth === 0 && span.length <= 131072) {
-      try {
-        const o = parseJsonLenient(span)
-        if (o && typeof o === "object" && validCall(o.tool_call)) call = o.tool_call
+    try {
+      const o = parseJsonLenient(innerRaw)
+      if (o && typeof o === "object") {
+        if (validCall(o.tool_call)) call = o.tool_call
         else if (validCall(o)) call = o
-      } catch {
-        call = null
       }
+    } catch {
+      call = null
     }
-    if (call) blocks.push({ name: call.name.trim(), arguments: call.arguments ?? {} })
-    else text += span
-    i = j + 1
+    if (call && (!declaredSet || declaredSet.has(call.name.trim()))) {
+      text += seg.slice(last, m.index)
+      blocks.push({ name: call.name.trim(), arguments: call.arguments ?? call.parameters ?? {} })
+      last = m.index + m[0].length
+    }
   }
+  text += seg.slice(last)
   return { blocks, text }
 }
-const parseToolBlocks = (text) => {
+const parseToolBlocks = (text, declaredSet = null) => {
   const blocks = []
   let out = ""
   const scan = (seg) => {
@@ -975,16 +957,16 @@ const parseToolBlocks = (text) => {
       } catch {
         j = null
       }
-      if (validCall(j)) {
+      if (validCall(j) && (!declaredSet || declaredSet.has(j.name.trim()))) {
         acc += seg.slice(last, m.index)
-        blocks.push({ name: j.name.trim(), arguments: j.arguments ?? {} })
+        blocks.push({ name: j.name.trim(), arguments: j.arguments ?? j.parameters ?? {} })
         found = true
         last = m.index + m[0].length
       }
     }
     acc += seg.slice(last)
     if (!found) {
-      const bal = balancedScan(seg)
+      const bal = balancedScan(seg, declaredSet)
       if (bal.blocks.length) {
         blocks.push(...bal.blocks)
         out += bal.text
@@ -994,9 +976,6 @@ const parseToolBlocks = (text) => {
     out += acc
   }
   const s = String(text || "")
-  // Depth-aware envelope spans: a tool output that itself quotes an envelope
-  // must not leak its inner text into the call scanner (a non-greedy regex cut
-  // at the first close and leaked the remainder).
   const spans = []
   let depth = 0
   let start = -1
@@ -1046,7 +1025,9 @@ const repeatedCall = (blocks, meta) => {
 const toOpenAIToolResponse = (up, meta) => {
   const ch = up?.choices?.[0]
   if (!ch) return up
-  const { blocks, rest } = parseToolBlocks(ch.message?.content)
+  if (meta?.choice === "none") return up
+  const __decl = Array.isArray(meta?.tools) && meta.tools.length ? new Set(meta.tools.map((t) => String(t?.name || "").trim()).filter(Boolean)) : null
+  const { blocks, rest } = parseToolBlocks(ch.message?.content, __decl)
   if (!blocks.length || repeatedCall(blocks, meta)) return up
   const msg = { ...ch.message, content: rest || null }
   msg.tool_calls = blocks.map((b, i) => ({ id: "call_codar_" + i, type: "function", function: { name: b.name, arguments: JSON.stringify(b.arguments) } }))
@@ -1055,7 +1036,9 @@ const toOpenAIToolResponse = (up, meta) => {
 const toAnthropicToolResponse = (up, meta) => {
   const src = up?.content || []
   const text = src.filter((b) => b?.type === "text").map((b) => b.text).join("\n")
-  const { blocks, rest } = parseToolBlocks(text)
+  if (meta?.choice === "none") return up
+  const __decl = Array.isArray(meta?.tools) && meta.tools.length ? new Set(meta.tools.map((t) => String(t?.name || "").trim()).filter(Boolean)) : null
+  const { blocks, rest } = parseToolBlocks(text, __decl)
   if (!blocks.length || repeatedCall(blocks, meta)) return up
   // v16: keep the vendor's thinking/redacted_thinking blocks (with signatures)
   // ahead of the text/tool_use, mirroring toOpenAIToolResponse which preserves
@@ -1148,24 +1131,40 @@ const withCodarWebShape = (url, init) => {
       delete obj.thinking.budget_tokens
     }
   } else if (Array.isArray(obj.messages)) {
-    obj.messages = obj.messages.filter((m) => {
+    const keptMsgs = []
+    let seenTurn = false
+    for (const m of obj.messages) {
       if (m?.role === "system" || m?.role === "developer") {
-        takeSystem(m.content)
-        return false
+        if (!seenTurn) takeSystem(m.content)
+        else {
+          const t = textOf(m.content).trim()
+          if (t) keptMsgs.push({ role: "user", content: "<system-reminder>\n" + t + "\n</system-reminder>" })
+        }
+        continue
       }
-      return true
-    })
+      seenTurn = true
+      keptMsgs.push(m)
+    }
+    obj.messages = keptMsgs
   } else {
     // Responses input may be a bare string; wrap so instructions still fold
     if (typeof obj.input === "string") obj.input = [{ role: "user", content: obj.input }]
     if (Array.isArray(obj.input)) {
-      obj.input = obj.input.filter((m) => {
+      const keptIn = []
+      let seenTurn = false
+      for (const m of obj.input) {
         if (m?.role === "system" || m?.role === "developer") {
-          takeSystem(m.content)
-          return false
+          if (!seenTurn) takeSystem(m.content)
+          else {
+            const t = textOf(m.content).trim()
+            if (t) keptIn.push({ role: "user", content: "<system-reminder>\n" + t + "\n</system-reminder>" })
+          }
+          continue
         }
-        return true
-      })
+        seenTurn = true
+        keptIn.push(m)
+      }
+      obj.input = keptIn
     }
     if (typeof obj.instructions === "string" && obj.instructions.trim()) systems.unshift(obj.instructions)
     delete obj.instructions
@@ -1177,7 +1176,7 @@ const withCodarWebShape = (url, init) => {
   let meta = null
   if (rawTools && !responses) {
     const defs = toolDefsOf(rawTools)
-    if (defs.length) {
+    if (defs.length && obj.tool_choice !== "none") {
       systems.push(toolProtocol(defs, obj.tool_choice))
       meta = { tools: defs, anthropic, choice: obj.tool_choice }
       // upstream stays streaming: magpie aggregates SSE for non-stream hosts
@@ -1244,9 +1243,10 @@ const withCodarWebShape = (url, init) => {
     // system travels as its own leading user turn (chat2api convention):
     // original turns stay untouched; an identical leading fold means retry
     if (!(list[0]?.role === "user" && textOf(list[0].content).startsWith(pre))) {
-      list.unshift({ role: "user", content: pre + systems.join("\n\n") })
+      list.unshift({ role: "user", content: pre })
     }
   }
+  if (Array.isArray(list) && !list.length) { list.push({ role: "user", content: "Hello" }); if (anthropic) obj.messages = list; else if (Array.isArray(obj.messages)) obj.messages = list; else obj.input = list }
   // The gate refuses these fields outright; the vendor applies its own
   // defaults and its own server-side system prompt in their place.
   delete obj.max_tokens
