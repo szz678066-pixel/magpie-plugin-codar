@@ -1269,6 +1269,7 @@ const withCodarWebShape = (url, init) => {
 // only — a restarted magpie asks the vendor again and follows its answer.
 const claimedCampaigns = new Set()
 const claimingCampaign = new Map()
+const __checkinRunning = new Map()
 
 // claimFreeModelsOnce is claimFreeModel with that guard around it. The
 // campaign is named by the vendor's own answer, so the record is asked about
@@ -1290,6 +1291,8 @@ const withActivitiesOnce = (token, username, opts = {}) => {
         labels.push("已领取免费模型")
       }
     } catch { /* best effort */ }
+    if (typeof opts.paceGap === "function") await opts.paceGap()
+    else await new Promise((res) => setTimeout(res, 1200))
     try {
       const got = await claimInviteModel(token, {
         ...opts,
@@ -2020,7 +2023,7 @@ const normalizeFailure = (res) => {
     meta.httpStatus === 429 ||
     meta.httpCode === 429 ||
     /^(?:rate_limit|too_many_requests|rate_limited)$/i.test(String(meta.wordCode || "")) ||
-    /429|限流|频繁|too${bs}s+many|rate${bs}s*limit|频率|稍后重试|稍后再试|请求过快|throttl/i.test(words)
+    /429|限流|频繁|too\s+many|rate\s*limit|频率|稍后重试|稍后再试|请求过快|throttl/i.test(words)
   if (isRate) {
     const secs = checkinWaitSecs(meta.bodySecs) || checkinWaitSecs(meta.headerSecs) || 0
     const hold = Math.max(600, secs || 1800)
@@ -2031,7 +2034,9 @@ const normalizeFailure = (res) => {
     return { ...clean, signIn: "expired", until: clean.until || safeTime(Date.now() + 3600_000) }
   }
   if (meta.kind === "restricted" || meta.kind === "client_gate") {
-    return { ...clean, until: clean.until || safeTime(Date.now() + 1800_000) }
+    // 账号被上游风控限制时拉长冷却（至少 6 小时），避免每 30 分钟重刷刺激风控
+    const curT = typeof clean.until === 'number' ? clean.until : Date.parse(clean.until || '')
+    return { ...clean, signIn: "kept", until: Number.isFinite(curT) && curT > Date.now() + 6 * 3600_000 ? clean.until : safeTime(Date.now() + 6 * 3600_000 + 1800_000) }
   }
   if (!clean.until) {
     const secs = checkinWaitSecs(meta.bodySecs) || checkinWaitSecs(meta.headerSecs) || 1800
@@ -2056,7 +2061,7 @@ const runCheckin = async (getAuth) => {
     }
   }
   const username = usernameOf(token)
-  if (!username) return { outcome: "failed", message: "令牌里没有账号名，请粘贴科搭OAuth登录后的完整令牌" }
+  if (!username) return { outcome: "failed", message: "令牌里没有账号名，请粘贴科搭OAuth登录后的完整令牌", until: safeTime(Date.now() + 3600_000) }
   if (expired(token)) {
     return { outcome: "failed", signIn: "expired", message: "登录已过期，请重新登录", until: safeTime(Date.now() + 3600_000) }
   }
@@ -2097,7 +2102,9 @@ const runCheckin = async (getAuth) => {
   const withActivities = async (answer) => {
     let labels = []
     try {
-      labels = (await withActivitiesOnce(token, username, { fetchImpl, timeoutMs: Math.min(TIMEOUT_MS, left()) })) || []
+      // 签到写请求与活动领取写请求之间留 1–2 秒拟人随机间隔，防 WAF 连击识别
+      await new Promise((res) => setTimeout(res, 1000 + Math.floor(Math.random() * 1000)))
+      labels = (await withActivitiesOnce(token, username, { fetchImpl, timeoutMs: Math.min(TIMEOUT_MS, left()), paceGap: () => new Promise((res) => setTimeout(res, 1000 + Math.floor(Math.random() * 1000))) })) || []
     } catch {
       labels = []
     }
@@ -2576,7 +2583,36 @@ const runCheckin = async (getAuth) => {
       // checkinOf), and flagging an expired account is usage's job (usage's
       // signIn is what gets read).
       async checkin(getAuth) {
-        return runCheckin(getAuth)
+        // 单账号进程内互斥：invite-model / free-model 领取与 daily-sign 并发时不叠加写请求
+        let a0 = null
+        try { a0 = await getAuth() } catch {}
+        const tok0 = tokenOf(a0)
+        const who = (tok0 && usernameOf(tok0)) || tok0 || "unknown"
+        const now = Date.now()
+        const norm = (r) => {
+          const out = { ...(r && typeof r === "object" ? r : {}) }
+          if (!out.outcome || !["claimed", "done", "ineligible", "inactive", "captcha", "action_required", "failed"].includes(out.outcome)) out.outcome = "failed"
+          const t = typeof out.until === "number" ? out.until : Date.parse(out.until || "")
+          if (!Number.isFinite(t) || t <= now) {
+            out.until = safeTime(now + (out.outcome === "failed" ? 3600_000 : 1800_000))
+          }
+          if (out.signIn === "expired" && !expired(tok0)) out.signIn = "kept"
+          else if (out.signIn !== "expired") out.signIn = "kept"
+          if (out.message) out.message = String(out.message).slice(0, 280)
+          return out
+        }
+        const prev = __checkinRunning.get(who)
+        if (prev) return prev
+        const task = (async () => {
+          try {
+            const r = await runCheckin(getAuth)
+            return norm(r)
+          } catch (e) {
+            return norm({ outcome: "failed", message: scrub(whyOf(e), tok0) || "签到异常，稍后重试" })
+          }
+        })().finally(() => { if (__checkinRunning.get(who) === task) __checkinRunning.delete(who) })
+        __checkinRunning.set(who, task)
+        return task
       },
       // Usage: point balance + today's check-in state + free model activities
       // (omit what can't be fetched).
@@ -3146,6 +3182,8 @@ const runCheckin = async (getAuth) => {
 export default CodarPlugin
 
 export const _internal = {
+  runCheckin: (getAuth) => runCheckin(getAuth),
+  __checkinRunning,
   setLoginWindowLauncher,
   refreshFlights,
   refreshBlockedUntil,
